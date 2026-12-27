@@ -1,0 +1,59 @@
+name: Gravity Air IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout Gravity Air patch
+        uses: actions/checkout@v4
+        with:
+          path: gravity-air
+
+      - name: Checkout pinned Cyanide-terminus
+        uses: actions/checkout@v4
+        with:
+          repository: kolbicz/Cyanide-terminus
+          ref: 2ade2d1c2bd48c151e2f0f73f8857b12053cec05
+          path: upstream
+
+      - name: Apply Gravity Air patch
+        working-directory: upstream
+        run: |
+          git apply --check ../gravity-air/patches/gravity-air.patch
+          git apply ../gravity-air/patches/gravity-air.patch
+          git diff --stat
+
+      - name: Select latest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$LATEST_XCODE" ]; then sudo xcode-select -s "$LATEST_XCODE"; fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build unsigned arm64e Gravity-only IPA
+        working-directory: upstream
+        run: ./build-gravity-air.sh
+
+      - name: Verify IPA
+        working-directory: upstream
+        run: |
+          IPA=$(ls build/GravityAir-iphone18.4-24A446-*.ipa | head -1)
+          test -n "$IPA"
+          unzip -l "$IPA" | head -40
+          shasum -a 256 "$IPA" | tee "$IPA.sha256"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GravityAir-iphone18.4-24A446-unsigned
+          path: |
+            upstream/build/GravityAir-iphone18.4-24A446-*.ipa
+            upstream/build/GravityAir-iphone18.4-24A446-*.ipa.sha256
