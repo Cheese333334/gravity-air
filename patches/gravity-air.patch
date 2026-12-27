@@ -1,0 +1,673 @@
+diff --git a/.github/workflows/gravity-air.yml b/.github/workflows/gravity-air.yml
+new file mode 100644
+index 0000000..5185c00
+--- /dev/null
++++ b/.github/workflows/gravity-air.yml
+@@ -0,0 +1,37 @@
++name: Gravity Air IPA
++
++on:
++  workflow_dispatch:
++  push:
++    branches: [main]
++    paths:
++      - 'Cyanide/**'
++      - 'scripts/build.sh'
++      - 'build-gravity-air.sh'
++      - '.github/workflows/gravity-air.yml'
++
++jobs:
++  build:
++    runs-on: macos-latest
++    steps:
++      - uses: actions/checkout@v4
++      - name: Select Xcode
++        run: |
++          LATEST_XCODE=$(ls -d /Applications/Xcode*.app 2>/dev/null | sort -V | tail -1)
++          if [ -n "$LATEST_XCODE" ]; then sudo xcode-select -s "$LATEST_XCODE"; fi
++          xcodebuild -version
++          xcrun --sdk iphoneos --show-sdk-version
++      - name: Build unsigned arm64e Gravity-only IPA
++        run: ./build-gravity-air.sh
++      - name: Verify IPA
++        run: |
++          IPA=$(ls build/GravityAir-iphone18.4-24A446-*.ipa | head -1)
++          test -n "$IPA"
++          unzip -l "$IPA" | head -40
++          shasum -a 256 "$IPA" | tee "$IPA.sha256"
++      - uses: actions/upload-artifact@v4
++        with:
++          name: GravityAir-iphone18.4-24A446-unsigned
++          path: |
++            build/GravityAir-iphone18.4-24A446-*.ipa
++            build/GravityAir-iphone18.4-24A446-*.ipa.sha256
+diff --git a/Cyanide/AppDelegate.m b/Cyanide/AppDelegate.m
+index 2082a4c..fcdb61e 100644
+--- a/Cyanide/AppDelegate.m
++++ b/Cyanide/AppDelegate.m
+@@ -71,6 +71,7 @@ static dispatch_source_t g_sigterm_source;
+     ds_keepalive_apply_enabled([[NSUserDefaults standardUserDefaults] boolForKey:kSettingsKeepAlive]);
+     [self installTerminationHandlers];
+     [self installBarAppearances];
++    #if !CY_GRAVITY_ONLY
+     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"TerminusAutoConfirmQueue"]) {
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+@@ -89,6 +90,8 @@ static dispatch_source_t g_sigterm_source;
+                    started);
+         });
+     }
++#endif
++    #if !CY_GRAVITY_ONLY
+     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"TerminusAutoRunTweaks"]) {
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+@@ -96,6 +99,8 @@ static dispatch_source_t g_sigterm_source;
+             settings_run_actions();
+         });
+     }
++#endif
++    #if !CY_GRAVITY_ONLY
+     if ([[NSUserDefaults standardUserDefaults] boolForKey:@"TerminusForceStaticTweaks"]) {
+         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+@@ -114,6 +119,7 @@ static dispatch_source_t g_sigterm_source;
+             settings_run_actions();
+         });
+     }
++#endif
+     cyanide_launch_trace("didFinishLaunching: exit");
+     return YES;
+ }
+diff --git a/Cyanide/SceneDelegate.m b/Cyanide/SceneDelegate.m
+index f574f56..3c15f99 100644
+--- a/Cyanide/SceneDelegate.m
++++ b/Cyanide/SceneDelegate.m
+@@ -184,6 +184,240 @@ static BOOL scene_request_launched_app(void)
+ static NSURL *g_scene_intent_url = nil;
+ static CYLocationRequestCompletion g_scene_intent_completion = nil;
+ 
++#if CY_GRAVITY_ONLY
++#import <sys/sysctl.h>
++#import "LogViewController.h"
++
++static NSString *CYGravitySysctl(NSString *name)
++{
++    char value[128] = {0};
++    size_t size = sizeof(value);
++    if (sysctlbyname(name.UTF8String, value, &size, NULL, 0) != 0 || size == 0) {
++        return @"unknown";
++    }
++    value[sizeof(value) - 1] = '\0';
++    return [NSString stringWithUTF8String:value] ?: @"unknown";
++}
++
++@interface CYGravityOnlyViewController : UIViewController
++@property (nonatomic, strong) UILabel *deviceLabel;
++@property (nonatomic, strong) UILabel *statusLabel;
++@property (nonatomic, strong) UIButton *actionButton;
++@property (nonatomic, strong) UISwitch *dockSwitch;
++@property (nonatomic, strong) UISegmentedControl *strengthControl;
++@property (nonatomic, assign) BOOL busy;
++@end
++
++@implementation CYGravityOnlyViewController
++
++- (BOOL)supportedTarget
++{
++    return [CYGravitySysctl(@"hw.machine") isEqualToString:@"iPhone18,4"] &&
++           [CYGravitySysctl(@"kern.osversion") isEqualToString:@"24A446"];
++}
++
++- (void)prepareDefaultsForEnabled:(BOOL)enabled
++{
++    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
++    NSArray<NSString *> *otherTweaks = @[
++        kSettingsSBCEnabled, kSettingsPowercuffEnabled,
++        kSettingsCarPlayWithoutSiriEnabled, kSettingsDSDisableAppLibrary,
++        kSettingsDSDisableIconFlyIn, kSettingsDSHideNewAppDots,
++        kSettingsDSZeroWakeAnimation, kSettingsDSZeroBacklightFade,
++        kSettingsDSDoubleTapToLock, kSettingsDSDragCoefficientEnabled,
++        kSettingsLayoutExtrasEnabled, kSettingsSBToolsWithTweaks,
++        kSettingsStatBarEnabled, kSettingsNSBarEnabled,
++        kSettingsNiceBarLiteEnabled, kSettingsAxonLiteEnabled,
++        kSettingsAppSwitcherGridEnabled, kSettingsFloatingDockEnabled,
++        kSettingsLockedPreviewsEnabled, kSettingsSwitcherAutoCloseEnabled,
++        kSettingsFastLockXLiteEnabled, kSettingsStageStripEnabled,
++        @"LocationSimEnabled", kSettingsThemerEnabled,
++        kSettingsSnowBoardLiteEnabled, kSettingsLiveWPEnabled,
++        kSettingsQuickLoaderEnabled, kSettingsRepoTweaksEnabled,
++        kSettingsExperimentalTweaksEnabled,
++    ];
++    for (NSString *key in otherTweaks) [d setBool:NO forKey:key];
++    [d setBool:YES forKey:kSettingsKeepAlive];
++    [d setBool:self.dockSwitch.isOn forKey:kSettingsGravityLiteDockEnabled];
++    NSArray<NSNumber *> *strengths = @[@75, @100, @125];
++    NSInteger index = MAX(0, MIN((NSInteger)strengths.count - 1,
++                                 self.strengthControl.selectedSegmentIndex));
++    [d setInteger:strengths[index].integerValue
++           forKey:kSettingsGravityLiteMagnitudePct];
++    [d setBool:enabled forKey:kSettingsGravityLiteEnabled];
++    [d synchronize];
++}
++
++- (void)refresh
++{
++    BOOL supported = self.supportedTarget;
++    BOOL enabled = [NSUserDefaults.standardUserDefaults
++        boolForKey:kSettingsGravityLiteEnabled];
++    BOOL applied = enabled && settings_tweak_is_applied(kSettingsGravityLiteEnabled);
++    BOOL running = self.busy || settings_run_in_flight();
++    self.deviceLabel.text = [NSString stringWithFormat:@"%@ · %@ · iOS %@",
++        CYGravitySysctl(@"hw.machine"), CYGravitySysctl(@"kern.osversion"),
++        UIDevice.currentDevice.systemVersion ?: @"unknown"];
++    if (!supported) {
++        self.statusLabel.text = @"仅支持 iPhone Air（iPhone18,4）+ iOS 27.0.1（24A446）。当前设备已 fail-closed，不会运行 Terminus。";
++    } else if (running) {
++        self.statusLabel.text = @"正在运行，请保持应用在前台并等待完成。";
++    } else if (applied) {
++        self.statusLabel.text = @"重力图标已启用。不要强杀应用；回到桌面倾斜手机即可改变重力方向。";
++    } else if (enabled) {
++        self.statusLabel.text = @"上次已请求启用，但当前会话未确认生效。可以恢复布局，或重启后重新启用。";
++    } else {
++        self.statusLabel.text = @"点一次即可运行 Terminus、连接 SpringBoard 并启用桌面重力图标。";
++    }
++    NSString *title = running ? @"处理中…" :
++        ((applied || enabled) ? @"恢复图标布局" : @"一键启用重力图标");
++    [self.actionButton setTitle:title forState:UIControlStateNormal];
++    self.actionButton.enabled = supported && !running;
++    self.actionButton.alpha = self.actionButton.enabled ? 1.0 : 0.45;
++    self.dockSwitch.enabled = supported && !running && !applied;
++    self.strengthControl.enabled = supported && !running && !applied;
++}
++
++- (void)actionTapped
++{
++    if (!self.supportedTarget || self.busy || settings_run_in_flight()) return;
++    BOOL enabled = [NSUserDefaults.standardUserDefaults
++        boolForKey:kSettingsGravityLiteEnabled];
++    BOOL applied = enabled && settings_tweak_is_applied(kSettingsGravityLiteEnabled);
++    BOOL enable = !(applied || enabled);
++    [self prepareDefaultsForEnabled:enable];
++    self.busy = YES;
++    [self refresh];
++    settings_run_actions();
++}
++
++- (void)showLog
++{
++    LogViewController *log = [LogViewController new];
++    log.title = @"日志";
++    [self.navigationController pushViewController:log animated:YES];
++}
++
++- (void)actionsCompleted:(NSNotification *)note
++{
++    self.busy = NO;
++    NSString *message = note.userInfo[kSettingsActionsDidCompleteMessageKey];
++    BOOL success = [note.userInfo[kSettingsActionsDidCompleteSuccessKey] boolValue];
++    [self refresh];
++    if (message.length) {
++        self.statusLabel.text = success ? message :
++            [NSString stringWithFormat:@"%@\n失败后请先重启，再重新尝试；不要在同一开机周期反复重试 RemoteCall。", message];
++    }
++}
++
++- (void)applyStatusChanged:(NSNotification *)note
++{
++    NSString *message = note.userInfo[kSettingsApplyStatusTextKey];
++    if (message.length) self.statusLabel.text = message;
++}
++
++- (void)viewDidLoad
++{
++    [super viewDidLoad];
++    self.title = @"Gravity Air";
++    self.view.backgroundColor = UIColor.systemBackgroundColor;
++    self.navigationItem.rightBarButtonItem =
++        [[UIBarButtonItem alloc] initWithTitle:@"日志"
++                                         style:UIBarButtonItemStylePlain
++                                        target:self
++                                        action:@selector(showLog)];
++
++    UILabel *title = [UILabel new];
++    title.text = @"桌面重力图标";
++    title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleLargeTitle];
++    title.adjustsFontForContentSizeCategory = YES;
++
++    self.deviceLabel = [UILabel new];
++    self.deviceLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
++    self.deviceLabel.textColor = UIColor.secondaryLabelColor;
++    self.deviceLabel.adjustsFontForContentSizeCategory = YES;
++
++    self.statusLabel = [UILabel new];
++    self.statusLabel.numberOfLines = 0;
++    self.statusLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
++    self.statusLabel.adjustsFontForContentSizeCategory = YES;
++
++    UILabel *dockLabel = [UILabel new];
++    dockLabel.text = @"包含 Dock";
++    dockLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
++    self.dockSwitch = [UISwitch new];
++    self.dockSwitch.on = [NSUserDefaults.standardUserDefaults
++        boolForKey:kSettingsGravityLiteDockEnabled];
++    UIStackView *dockRow = [[UIStackView alloc]
++        initWithArrangedSubviews:@[dockLabel, self.dockSwitch]];
++    dockRow.axis = UILayoutConstraintAxisHorizontal;
++    dockRow.alignment = UIStackViewAlignmentCenter;
++    dockRow.distribution = UIStackViewDistributionEqualSpacing;
++
++    UILabel *strengthLabel = [UILabel new];
++    strengthLabel.text = @"重力强度";
++    strengthLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
++    self.strengthControl = [[UISegmentedControl alloc]
++        initWithItems:@[@"75%", @"100%", @"125%"]];
++    NSInteger magnitude = [NSUserDefaults.standardUserDefaults
++        integerForKey:kSettingsGravityLiteMagnitudePct];
++    self.strengthControl.selectedSegmentIndex =
++        magnitude <= 75 ? 0 : (magnitude >= 125 ? 2 : 1);
++
++    self.actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
++    self.actionButton.titleLabel.font =
++        [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
++    self.actionButton.backgroundColor = UIColor.systemGreenColor;
++    [self.actionButton setTitleColor:UIColor.whiteColor
++                            forState:UIControlStateNormal];
++    self.actionButton.layer.cornerRadius = 16;
++    [self.actionButton addTarget:self
++                          action:@selector(actionTapped)
++                forControlEvents:UIControlEventTouchUpInside];
++    [self.actionButton.heightAnchor constraintEqualToConstant:56].active = YES;
++
++    UILabel *warning = [UILabel new];
++    warning.numberOfLines = 0;
++    warning.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
++    warning.textColor = UIColor.secondaryLabelColor;
++    warning.text = @"实验功能：错误偏移或中断的 RemoteCall 可能导致 SpringBoard 重启或 kernel panic。启用后应用需保持存活以提供倾斜数据；重启后需重新启用。";
++
++    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[
++        title, self.deviceLabel, self.statusLabel, dockRow,
++        strengthLabel, self.strengthControl, self.actionButton, warning,
++    ]];
++    stack.axis = UILayoutConstraintAxisVertical;
++    stack.spacing = 18;
++    stack.translatesAutoresizingMaskIntoConstraints = NO;
++    [self.view addSubview:stack];
++    UILayoutGuide *guide = self.view.safeAreaLayoutGuide;
++    [NSLayoutConstraint activateConstraints:@[
++        [stack.leadingAnchor constraintEqualToAnchor:guide.leadingAnchor constant:24],
++        [stack.trailingAnchor constraintEqualToAnchor:guide.trailingAnchor constant:-24],
++        [stack.topAnchor constraintEqualToAnchor:guide.topAnchor constant:32],
++    ]];
++
++    NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
++    [center addObserver:self selector:@selector(actionsCompleted:)
++                   name:kSettingsActionsDidCompleteNotification object:nil];
++    [center addObserver:self selector:@selector(applyStatusChanged:)
++                   name:kSettingsApplyStatusDidChangeNotification object:nil];
++    [self refresh];
++}
++
++- (void)viewWillAppear:(BOOL)animated
++{
++    [super viewWillAppear:animated];
++    [self refresh];
++}
++
++- (void)dealloc
++{
++    [NSNotificationCenter.defaultCenter removeObserver:self];
++}
++@end
++#endif
++
+ @implementation SceneDelegate
+ 
+ 
+@@ -213,6 +447,14 @@ static CYLocationRequestCompletion g_scene_intent_completion = nil;
+         };
+         [self.window addGestureRecognizer:watcher];
+     }
++#if CY_GRAVITY_ONLY
++    if (self.window &&
++        ![self.window.rootViewController isKindOfClass:UINavigationController.class]) {
++        CYGravityOnlyViewController *gravity = [CYGravityOnlyViewController new];
++        self.window.rootViewController =
++            [[UINavigationController alloc] initWithRootViewController:gravity];
++    }
++#endif
+     UITabBarController *tab = (UITabBarController *)self.window.rootViewController;
+     if ([tab isKindOfClass:UITabBarController.class] && tab.viewControllers.count > 1) {
+         // iOS 26+: collapse the floating tab bar into a pill while the user
+@@ -275,6 +517,10 @@ static BOOL scene_is_power_url(NSURL *url) {
+ }
+ 
+ - (BOOL)acceptLinkURL:(NSURL *)url {
++#if CY_GRAVITY_ONLY
++    (void)url;
++    return NO;
++#endif
+     if (scene_is_power_url(url)) {
+         // Same reasoning as Location Services: any app could restart the
+         // device, so these links are off unless the user turns them on.
+@@ -344,6 +590,10 @@ static BOOL scene_is_power_url(NSURL *url) {
+         // Shortcuts shows this text when the action fails: in the app language.
+         completion(ok, CyanideLocalized(message) ?: @"");
+     };
++#if CY_GRAVITY_ONLY
++    once(NO, @"Gravity-only build does not accept external actions.");
++    return;
++#endif
+     if (![url isKindOfClass:NSURL.class]) { once(NO, @"Invalid request."); return; }
+     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+         if ([scene.delegate isKindOfClass:SceneDelegate.class]) {
+@@ -1162,6 +1412,9 @@ static const double kQuietMinPhase = 0.35;   // a phase stays readable at least
+ 
+ 
+ - (void)runUpdateCheck {
++#if CY_GRAVITY_ONLY
++    return;
++#endif
+     UITabBarController *tab = (UITabBarController *)self.window.rootViewController;
+     if (![tab isKindOfClass:UITabBarController.class]) return;
+     // UpdateChecker walks `presentedViewController` to find the topmost VC and
+diff --git a/Cyanide/kexploit/offsets.m b/Cyanide/kexploit/offsets.m
+index 0d55154..3cb49f9 100644
+--- a/Cyanide/kexploit/offsets.m
++++ b/Cyanide/kexploit/offsets.m
+@@ -198,11 +198,14 @@ static bool is_ipad_device(void) {
+     return strncmp(machine, "iPad", 4) == 0;
+ }
+ 
+-static bool offsets_machine_is_iphone18_2(void) {
++static bool offsets_machine_is_h18_24a446(void) {
+     char machine[64] = {0};
+     size_t sz = sizeof(machine);
+     if (sysctlbyname("hw.machine", machine, &sz, NULL, 0) != 0) return false;
+-    return strcmp(machine, "iPhone18,2") == 0;
++    // Exact 24A446 targets admitted by terminus_backend.m that share the
++    // H18/SPTM kernel layout: iPhone 17 Pro Max and iPhone Air.
++    return strcmp(machine, "iPhone18,2") == 0 ||
++           strcmp(machine, "iPhone18,4") == 0;
+ }
+ 
+ // Devices where Memory Integrity Enforcement blocks the exploit: iPhone 17 and
+@@ -1085,8 +1088,8 @@ void offsets_init(void) {
+         off_ipc_entry_ie_object = 0x0;
+         off_ipc_port_ip_kobject = 0x50;
+ 
+-        if (offsets_machine_is_iphone18_2()) {
+-            // -- iPhone18,2 / 24A446 (A19 Pro, SPTM) --
++        if (offsets_machine_is_h18_24a446()) {
++            // -- iPhone18,2 / iPhone18,4 / 24A446 (A19 Pro, SPTM) --
+             // This generation's kernel moves to the 0xfffffe VA window used
+             // by the M-series; the A-series 0xfffffff0 window would reject
+             // every kernel pointer below.
+diff --git a/Cyanide/kexploit/terminus_backend.m b/Cyanide/kexploit/terminus_backend.m
+index 003d850..50b25a9 100644
+--- a/Cyanide/kexploit/terminus_backend.m
++++ b/Cyanide/kexploit/terminus_backend.m
+@@ -155,12 +155,14 @@ static bool TerminusCyanideOffsetsSupported(NSString *machine, NSString *build)
+     if ([build isEqualToString:@"24B156"] && TerminusIsA13Machine(machine)) {
+         return true;
+     }
+-    // iPhone 17 Pro Max, iPhone 15 Pro Max, iPhone 18 Pro, and iPhone SE 2
+-    // on 27.0.1 / 24A446.  These are the exact-build profiles carried by the
+-    // Terminus remote-call table; the 18,2 row is the iPhone 17 Pro Max
+-    // build Cyanide was validated on.
++    // iPhone 17 Pro Max, iPhone Air, iPhone 15 Pro Max, iPhone 18 Pro,
++    // and iPhone SE 2 on 27.0.1 / 24A446.  These are the exact-build
++    // profiles carried by the Terminus remote-call table; the 18,2 row is
++    // the iPhone 17 Pro Max build Cyanide was validated on, and the 18,4
++    // row is the iPhone Air build validated by the Terminus Demo port.
+     if ([build isEqualToString:@"24A446"] &&
+         ([machine isEqualToString:@"iPhone18,2"] ||
++         [machine isEqualToString:@"iPhone18,4"] ||
+          [machine isEqualToString:@"iPhone16,2"] ||
+          [machine isEqualToString:@"iPhone19,2"] ||
+          [machine isEqualToString:@"iPhone12,8"])) {
+@@ -384,6 +386,9 @@ static uint64_t TerminusAllprocStatic(const char *identifier)
+         strcmp(identifier, "iphone18,2-24A446-kaslr") == 0) {
+         return 0xfffffe000b79c840ULL;
+     }
++    if (strcmp(identifier, "iphone18,4-24A446") == 0) {
++        return 0xfffffe000b7f8840ULL;
++    }
+     if (strcmp(identifier, "iphone16,2-24A446") == 0) {
+         return 0xfffffff00b31da48ULL;
+     }
+diff --git a/Cyanide/terminus/sources/krw/offsets_24a94425.h b/Cyanide/terminus/sources/krw/offsets_24a94425.h
+index 1016904..d52446f 100644
+--- a/Cyanide/terminus/sources/krw/offsets_24a94425.h
++++ b/Cyanide/terminus/sources/krw/offsets_24a94425.h
+@@ -280,6 +280,7 @@ typedef enum {
+     KRWDuoRemoteCallTarget24A94425,
+     KRWDuoRemoteCallTarget24A446,
+     KRWDuoRemoteCallTarget24A446H18,
++    KRWDuoRemoteCallTarget24A446H18Air,
+     KRWDuoRemoteCallTarget24A446H18Phone16,
+     KRWDuoRemoteCallTarget24B156A13,
+ } KRWDuoRemoteCallTarget;
+@@ -315,6 +316,9 @@ static inline KRWDuoRemoteCallTarget KRWDuoRemoteCallCurrentTarget(void)
+                     KRWDuoSystemValueEquals("hw.machine", "iPhone18,2")) &&
+                    KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
+             target = KRWDuoRemoteCallTarget24A446H18;
++        } else if (KRWDuoSystemValueEquals("hw.machine", "iPhone18,4") &&
++                   KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
++            target = KRWDuoRemoteCallTarget24A446H18Air;
+         } else if (KRWDuoSystemValueEquals("hw.machine", "iPhone16,2") &&
+                    KRWDuoSystemValueEquals("kern.osversion", "24A446")) {
+             target = KRWDuoRemoteCallTarget24A446H18Phone16;
+@@ -393,6 +397,35 @@ KRWDuoRemoteCallOffsetsForCurrentTarget(void)
+         });
+         return &offsets;
+     }
++    if (target == KRWDuoRemoteCallTarget24A446H18Air) {
++        static dispatch_once_t once;
++        static KRWDuoRemoteCallOffsets offsets;
++        dispatch_once(&once, ^{
++            offsets = kKRWDuoRemoteCallOffsets24A94425;
++            /* iPhone Air (iPhone18,4 / D23AP) on iOS 27.0.1 (24A446).
++             * Globals and H18 thread geometry from
++             * Cheese333334/terminus-iphone-air; this exact tuple completed
++             * krw_duo_remote_call into SpringBoard on hardware. */
++            offsets.allproc = UINT64_C(0xfffffe000b7f8840);
++            offsets.pid_hash_descriptor = UINT64_C(0xfffffe000b8af618);
++            offsets.platform_task_policy = UINT64_C(0xfffffe0007ea5600);
++            offsets.task_shared_region_slide = 0x644;
++            offsets.thread_control_port = 0x458;
++            offsets.thread_t_tro = 0x420;
++            offsets.thread_task_threads = 0x410;
++            offsets.thread_mutex_lck_mtx_data = 0x448;
++            offsets.thread_ctid = 0x4f8;
++            offsets.thread_ipc_active = 0x43b;
++            offsets.thread_ast = 0x43c;
++            offsets.thread_size = 0x5e0;
++            offsets.thread_zone_element_size = 0x7e0;
++            offsets.thread_mach_exc_os_reason = 0x3c0;
++            offsets.thread_mach_exc_type = 0x3c4;
++            offsets.thread_mach_exc_code = 0x3c8;
++            offsets.thread_mach_exc_subcode = 0x3d0;
++        });
++        return &offsets;
++    }
+     if (target == KRWDuoRemoteCallTarget24A446H18Phone16) {
+         static dispatch_once_t once;
+         static KRWDuoRemoteCallOffsets offsets;
+diff --git a/Cyanide/terminus/sources/krw/target_profile.m b/Cyanide/terminus/sources/krw/target_profile.m
+index 0523cf2..06cc604 100644
+--- a/Cyanide/terminus/sources/krw/target_profile.m
++++ b/Cyanide/terminus/sources/krw/target_profile.m
+@@ -822,6 +822,72 @@ static const KRWTargetProfile kProfiles[] = {
+             "c12e9328a4a7a0c16a402ad9a9706ba77c3a480853ebaab8f4db116c8747b83d",
+         .zeroMapCount = 2,
+     },
++    {
++        // iPhone Air (iPhone18,4 / D23AP) on iOS 27.0.1 (24A446).
++        // Profile and RemoteCall offsets from
++        // Cheese333334/terminus-iphone-air; the arm64e Demo completed
++        // krw_duo_remote_call into SpringBoard on this exact machine/build.
++        // The carrier plan follows the validated iPhone18,2 / 24A446
++        // profile (A19 Pro, HWX subtype 10). Other iPhone Air builds are
++        // intentionally not admitted by the Gravity-only build.
++        .identifier = "iphone18,4-24A446",
++        .machine = "iPhone18,4",
++        .build = "24A446",
++        .capabilities = KRWCapabilityBootKCRead |
++            KRWCapabilityBootKCWrite |
++            KRWCapabilityUnalignedBufferIO |
++            KRWCapabilityExactRelayRestore |
++            KRWCapabilityTransientZeroWrite |
++            KRWCapabilityArbitraryMappedRead |
++            KRWCapabilityArbitraryMappedWrite |
++            KRWCapabilityCrossQwordIO |
++            KRWCapabilityCrossPageIO |
++            KRWCapabilityNeighborPreserving |
++            KRWCapabilityPersistentLifecycle,
++        .staticKernelBase = 0xfffffe000700c000ULL,
++        .imageSize = 0x4a18000ULL,
++        .traceRingBase = 0xfffffe000b9dd6f0ULL,
++        .traceRingCounter = 0xfffffe000b9f56f0ULL,
++        .scratchBase = 0xfffffe000ba21000ULL,
++        .scratchSize = 0x3000ULL,
++        .textExecBase = 0xfffffe000aba4000ULL,
++        .textExecProbeSize = 0x100000ULL,
++        .hostVMInfo64ControlBase = 0xfffffe000b770128ULL,
++        .hostVMInfo64DataBase = 0xfffffe000b871030ULL,
++        .hostVMInfo64Size = 0x1a0,
++        .bulkReadControlBase = 0xfffffe000b770218ULL,
++        .bulkReadDataBase = 0xfffffe000b8712ccULL,
++        .bulkReadFlavor = 3,
++        .bulkReadCount = 4,
++        .bulkReadAckControlBase = 0xfffffe000b770150ULL,
++        .bulkReadAckDataBase = 0xfffffe000b8711d0ULL,
++        .bulkReadAckFlavor = 5,
++        .bulkReadAckCount = 12,
++        .readPostObjectLinkOffset = 0x2710,
++        .readSinkLowPlane = 237,
++        .readSinkHighPlane = 238,
++        .hwxCPUSubtype = 10,
++        .readTemplate = "read_template",
++        .readTemplateSize = 65536,
++        .readTemplateSHA256 =
++            "40105d616b233d7cc629b5ab58f213d419ae00c2840d3d5771ce337b08cb1e24",
++        .writeTemplate = "write_max_template",
++        .writeTemplateSize = 81920,
++        .writeTemplateSHA256 =
++            "e42142a4703dc6f575eda8ce3b3044a77a4b35b51b22a731455c3585d188e280",
++        .writeLowPlane = 93,
++        .writeHighPlane = 94,
++        .exactBindVectorOffset = 0x160,
++        .exactWriteTemplate = "write_exact6_template",
++        .exactWriteTemplateSize = 81920,
++        .exactWriteTemplateSHA256 =
++            "8c176a4379c7c7ad30558ba5452c3f1f573f7b3bb430ddff48ae14a08cc8b636",
++        .zeroTemplate = "zero_h18_template",
++        .zeroTemplateSize = 81920,
++        .zeroTemplateSHA256 =
++            "c12e9328a4a7a0c16a402ad9a9706ba77c3a480853ebaab8f4db116c8747b83d",
++        .zeroMapCount = 2,
++    },
+     // iPad Air 5 (M1, T8103) on 24A446. OffsetFinder2-generated candidate;
+     // subtype-4 read_s4/zero_s4 carriers are hardware-untested.
+ {
+diff --git a/README-GRAVITY-AIR.md b/README-GRAVITY-AIR.md
+new file mode 100644
+index 0000000..7c5044f
+--- /dev/null
++++ b/README-GRAVITY-AIR.md
+@@ -0,0 +1,47 @@
++# Gravity Air（iPhone Air 重力图标一键版）
++
++基于 Cyanide-terminus 的 Gravity-only 分支。第一版严格限定：
++
++- 设备：iPhone Air（`iPhone18,4` / D23AP）
++- 系统：iOS 27.0.1（`24A446`）
++- 架构：`arm64e`
++- 产物：未签名 IPA，需自行重签/侧载
++
++其他设备或 build 会在 UI 层 fail-closed，不会运行 Terminus。iPhone Air 的
++27.0、27.2、27.2.1 profile 虽已在上游移植仓库中静态推导，但本分支不放行。
++
++## 使用
++
++1. 冷启动后打开 Gravity Air。
++2. 可选：是否包含 Dock、重力强度（75% / 100% / 125%）。
++3. 点「一键启用重力图标」，保持应用前台等待完成。
++4. 回到桌面倾斜手机；不要强杀应用，它需要保持存活提供倾斜数据。
++5. 恢复时回到应用点「恢复图标布局」。
++
++失败后先重启再重试，不要在同一开机周期反复重试 RemoteCall。错误偏移或中断的
++RemoteCall 可能导致 SpringBoard 重启或 kernel panic；只在自有/获授权测试机上使用，
++并提前备份。
++
++## 构建
++
++需要 macOS + Xcode：
++
++```sh
++./build-gravity-air.sh
++```
++
++产物位于 `build/GravityAir-iphone18.4-24A446-<version>.ipa`。仓库也提供
++GitHub Actions workflow（`.github/workflows/gravity-air.yml`）在 macOS runner
++上构建并上传未签名 IPA artifact。
++
++首次启用需要联网下载 exact-build kernelcache 以解析 KASLR（若本地缓存不存在）；
++解析会校验 profile 的 static base 与 image size，不匹配即中止。
++
++## 来源与许可
++
++- Cyanide / Cyanide-terminus：AGPL-3.0
++- Terminus：GPL-3.0
++- iPhone Air profile 与 RemoteCall 偏移：Cheese333334/terminus-iphone-air
++- Gravity Lite：Cyanide 内置的 RemoteCall-only Gravity 移植
++
++发布 IPA 时请同步公开对应源码并保留上游署名。
+diff --git a/build-gravity-air.sh b/build-gravity-air.sh
+new file mode 100755
+index 0000000..787f38f
+--- /dev/null
++++ b/build-gravity-air.sh
+@@ -0,0 +1,12 @@
++#!/usr/bin/env bash
++# Build the unsigned arm64e Gravity-only IPA for iPhone Air
++# (iPhone18,4) on iOS 27.0.1 (24A446). Requires macOS + Xcode.
++set -euo pipefail
++ROOT="$(cd "$(dirname "$0")" && pwd)"
++export CY_GRAVITY_ONLY=1
++export SCHEME="${SCHEME:-Cyanide}"
++export CONFIG="${CONFIG:-Release}"
++export SDK="${SDK:-iphoneos}"
++export ARCHS="${ARCHS:-arm64e}"
++export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-16.0}"
++exec "$ROOT/scripts/build.sh"
+diff --git a/scripts/build.sh b/scripts/build.sh
+index 9c8ff3b..71aeadc 100755
+--- a/scripts/build.sh
++++ b/scripts/build.sh
+@@ -85,6 +85,8 @@ PRODUCT_DIR="$DERIVED/Build/Products/${CONFIG}-${SDK_PLATFORM}"
+ APP_NAME="Cyanide.app"
+ if [ "$SCHEME" = "CyanideVPhone" ]; then
+     IPA_PREFIX="CyanideVPhone"
++elif [ "${CY_GRAVITY_ONLY:-0}" = "1" ]; then
++    IPA_PREFIX="GravityAir-iphone18.4-24A446"
+ else
+     IPA_PREFIX="Cyanide"
+ fi
+@@ -108,8 +110,13 @@ fi
+ # Extra preprocessor defines for experimental/test builds, e.g.
+ #   CY_EXTRA_DEFS="CY_TEST_ROBUST_RC_WAIT=1" ./build.sh
+ # Off by default, so normal builds are unchanged.
+-if [ -n "${CY_EXTRA_DEFS:-}" ]; then
+-    XCODEBUILD_EXTRA+=("GCC_PREPROCESSOR_DEFINITIONS=\$(inherited) $CY_EXTRA_DEFS")
++CY_DEFINES="${CY_EXTRA_DEFS:-}"
++if [ "${CY_GRAVITY_ONLY:-0}" = "1" ]; then
++    CY_DEFINES="$CY_DEFINES CY_GRAVITY_ONLY=1"
++    XCODEBUILD_EXTRA+=("INFOPLIST_KEY_CFBundleDisplayName=Gravity Air")
++fi
++if [ -n "$CY_DEFINES" ]; then
++    XCODEBUILD_EXTRA+=("GCC_PREPROCESSOR_DEFINITIONS=\$(inherited) $CY_DEFINES")
+ fi
+ 
+ mkdir -p build
